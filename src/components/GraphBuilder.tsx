@@ -1,9 +1,18 @@
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useCallback, useMemo } from 'react';
 import * as echarts from 'echarts';
 import type { EChartsOption } from 'echarts';
-import type { ChartData, Column, ZoomState } from '../types/ptat.types';
+import type { ChartData, Column, ZoomState, CustomPanel, PanelConfigWithSettings } from '../types/ptat.types';
 import { CPU_COLORS, POWER_COLORS } from '../utils/columnDefinitions';
 
+// Colors for dynamic panels
+const DYNAMIC_PANEL_COLORS = [
+  '#8B5CF6', // violet
+  '#EC4899', // pink
+  '#14B8A6', // teal
+  '#F59E0B', // amber
+  '#6366F1', // indigo
+  '#10B981', // emerald
+];
 
 interface GraphBuilderProps {
   data: ChartData | null;
@@ -14,6 +23,8 @@ interface GraphBuilderProps {
   externalZoom?: ZoomState;
   chartId?: string;
   compact?: boolean;  // For split view - uses smaller minHeight
+  customPanels?: CustomPanel[];  // Dynamic panels for additional columns
+  panelConfigs?: PanelConfigWithSettings[];  // Panel configuration with order and settings
 }
 
 export default function GraphBuilder({
@@ -24,7 +35,9 @@ export default function GraphBuilder({
   onZoomChange,
   externalZoom,
   chartId: _chartId = 'main',
-  compact = false
+  compact = false,
+  customPanels = [],
+  panelConfigs = []
 }: GraphBuilderProps) {
   // chartId is for debugging/identification purposes
   void _chartId;
@@ -32,6 +45,17 @@ export default function GraphBuilder({
   const chartInstance = useRef<echarts.ECharts | null>(null);
   const chartInitialized = useRef(false);
   const isExternalZoomUpdate = useRef(false);
+
+  // Get sorted panel order from panelConfigs
+  const sortedPanelOrder = useMemo(() => {
+    if (panelConfigs.length === 0) {
+      // Default order if no configs provided
+      return [1, 2, 3, 4, 5];
+    }
+    return [...panelConfigs]
+      .sort((a, b) => a.settings.order - b.settings.order)
+      .map(p => p.panelNumber);
+  }, [panelConfigs]);
 
   // Initialize chart instance
   useEffect(() => {
@@ -78,10 +102,10 @@ export default function GraphBuilder({
     if (!chartInstance.current || !data) return;
 
     // Build chart with initial legend selection
-    const option = buildChartOption(data, smoothingEnabled, buildLegendSelected(visibleColumns));
+    const option = buildChartOption(data, smoothingEnabled, buildLegendSelected(visibleColumns), customPanels, sortedPanelOrder, panelConfigs);
     chartInstance.current.setOption(option, true);
     chartInitialized.current = true;
-  }, [data, smoothingEnabled]); // NOT visibleColumns - handled separately
+  }, [data, smoothingEnabled, customPanels, sortedPanelOrder, panelConfigs]); // Rebuild when customPanels or panel config changes
 
   // Effect 2: Toggle visibility when COLUMNS change - single setOption call
   useEffect(() => {
@@ -175,18 +199,40 @@ function buildChartOption(
   data: ChartData,
   smoothingEnabled: boolean,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  legendSelected: any
+  legendSelected: any,
+  customPanels: CustomPanel[] = [],
+  panelOrder: number[] = [1, 2, 3, 4, 5],
+  panelConfigs: PanelConfigWithSettings[] = []
 ): EChartsOption {
+  // Create a map for quick panel settings lookup
+  const panelSettingsMap = new Map(
+    panelConfigs.map(p => [`panel${p.panelNumber}`, p.settings])
+  );
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const series: any[] = [];
-  const panelHeights = [12, 8, 20, 20, 15]; // Percentage heights for 5 panels
-  const panelGaps = [5, 3, 3, 3, 5]; // Gaps between panels
+
+  // Calculate panel count - 5 base panels plus custom panels
+  const visibleCustomPanels = customPanels.filter(p => p.visible);
+  const totalPanels = 5 + visibleCustomPanels.length;
+
+  // Dynamic panel heights - reduce base panel heights when custom panels exist
+  const baseHeights = visibleCustomPanels.length === 0
+    ? [12, 12, 20, 20, 15]  // Original heights when no custom panels
+    : [10, 10, 16, 16, 12]; // Reduced heights to make room
+  const customPanelHeight = visibleCustomPanels.length > 0
+    ? Math.min(12, Math.floor(30 / visibleCustomPanels.length))  // Share 30% among custom panels
+    : 0;
+
+  const panelHeights = [...baseHeights, ...visibleCustomPanels.map(() => customPanelHeight)];
+  const panelGaps = Array(totalPanels).fill(3);
+  panelGaps[0] = 5; // First gap
+  panelGaps[totalPanels - 1] = 5; // Last gap
 
   // Calculate actual data time range for auto-scaling X-axis
   let minTime = Infinity;
   let maxTime = -Infinity;
 
-  const updateTimeRange = (arr: Array<[number, number, string]>) => {
+  const updateTimeRange = (arr: Array<[number, number | string, string]>) => {
     for (const [t] of arr) {
       if (t < minTime) minTime = t;
       if (t > maxTime) maxTime = t;
@@ -208,13 +254,13 @@ function buildChartOption(
   if (minTime === Infinity) minTime = 0;
   if (maxTime === -Infinity) maxTime = 1000;
 
-  // Calculate grid positions
+  // Calculate grid positions - consistent left margin for all panels
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const grids: any[] = [];
   let currentTop = 5;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < totalPanels; i++) {
     grids.push({
-      left: 70,
+      left: 130,  // Consistent margin for all panels (accommodates IA Clip labels)
       right: 30,
       top: `${currentTop}%`,
       height: `${panelHeights[i]}%`
@@ -229,138 +275,336 @@ function buildChartOption(
     { gridIndex: 1, type: 'value', show: false, min: minTime, max: maxTime },
     { gridIndex: 2, type: 'value', show: false, min: minTime, max: maxTime },
     { gridIndex: 3, type: 'value', show: false, min: minTime, max: maxTime },
-    {
-      gridIndex: 4,
+    { gridIndex: 4, type: 'value', show: false, min: minTime, max: maxTime }
+  ];
+
+  // Add X-axes for custom panels
+  visibleCustomPanels.forEach((_, idx) => {
+    const gridIdx = 5 + idx;
+    const isLast = idx === visibleCustomPanels.length - 1;
+    xAxes.push({
+      gridIndex: gridIdx,
+      type: 'value',
+      show: isLast,  // Only show X-axis label on last panel
+      name: isLast ? 'Relative Time (mS)' : undefined,
+      nameLocation: 'center',
+      nameGap: 25,
+      min: minTime,
+      max: maxTime
+    });
+  });
+
+  // If no custom panels, show X-axis on the last base panel (grid index 4)
+  if (visibleCustomPanels.length === 0) {
+    const lastGridIndex = panelOrder.length - 1;
+    xAxes[lastGridIndex] = {
+      gridIndex: lastGridIndex,
       type: 'value',
       name: 'Relative Time (mS)',
       nameLocation: 'center',
       nameGap: 25,
       min: minTime,
       max: maxTime
-    }
-  ];
+    };
+  }
 
-  // Y-Axes for each panel
+  // Create mapping from panel number to grid index based on panelOrder
+  const panelToGridIndex = new Map<number, number>();
+  panelOrder.forEach((panelNum, gridIdx) => {
+    panelToGridIndex.set(panelNum, gridIdx);
+  });
+
+  // Helper to get grid split line settings from panel settings
+  const getGridSettings = (panelNum: number) => {
+    const settings = panelSettingsMap.get(`panel${panelNum}`);
+    return {
+      splitLine: {
+        show: settings?.showMajorGrid ?? false,
+        lineStyle: { color: '#e5e7eb', type: 'solid' as const }
+      },
+      minorSplitLine: {
+        show: settings?.showMinorGrid ?? false,
+        lineStyle: { color: '#f3f4f6', type: 'dashed' as const }
+      }
+    };
+  };
+
+  // Helper to get Y-axis min/max from panel settings
+  const getYAxisRange = (panelNum: number, defaultMin?: number, defaultMax?: number) => {
+    const settings = panelSettingsMap.get(`panel${panelNum}`);
+    return {
+      min: settings?.yAxisMin ?? defaultMin,
+      max: settings?.yAxisMax ?? defaultMax
+    };
+  };
+
+  // Y-Axes for each panel - built dynamically based on panelOrder
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const yAxes: any[] = [
-    { gridIndex: 0, name: 'CPU Residency', nameLocation: 'middle', nameGap: 45 },
-    { gridIndex: 1, name: 'IA Clip', nameLocation: 'middle', nameGap: 45 },
-    {
-      gridIndex: 2,
-      name: 'Temp (°C)',
+  const yAxes: any[] = [];
+
+  // Build Y-axis for each grid position based on panel order
+  panelOrder.forEach((panelNum, gridIdx) => {
+    const gridSettings = getGridSettings(panelNum);
+
+    switch (panelNum) {
+      case 1: // CPU Residency
+        yAxes.push({
+          gridIndex: gridIdx,
+          name: 'CPU Residency',
+          nameLocation: 'middle',
+          nameGap: 45,
+          ...getYAxisRange(1),
+          ...gridSettings
+        });
+        break;
+      case 2: // IA Clip
+        yAxes.push({
+          gridIndex: gridIdx,
+          type: 'category',
+          name: 'IA Clip',
+          nameLocation: 'middle',
+          nameGap: 120,
+          data: data.iaClipCategories || ['Not Clipped'],
+          axisLabel: {
+            fontSize: 10,
+            width: 110,
+            overflow: 'truncate',
+            interval: 0
+          },
+          ...gridSettings
+        });
+        break;
+      case 3: // Temperature
+        yAxes.push({
+          gridIndex: gridIdx,
+          name: 'Temp (°C)',
+          nameLocation: 'middle',
+          nameGap: 45,
+          ...getYAxisRange(3, 20, 100),
+          ...gridSettings
+        });
+        break;
+      case 4: // Frequency
+        yAxes.push({
+          gridIndex: gridIdx,
+          name: 'Freq (MHz)',
+          nameLocation: 'middle',
+          nameGap: 45,
+          ...getYAxisRange(4, 2000, 5600),
+          ...gridSettings
+        });
+        break;
+      case 5: // Power
+        yAxes.push({
+          gridIndex: gridIdx,
+          name: 'Power (W)',
+          nameLocation: 'middle',
+          nameGap: 45,
+          ...getYAxisRange(5),
+          ...gridSettings
+        });
+        break;
+    }
+  });
+
+  // Add Y-axes for custom panels
+  visibleCustomPanels.forEach((panel, idx) => {
+    const gridIdx = 5 + idx;
+    yAxes.push({
+      gridIndex: gridIdx,
+      name: panel.title,
       nameLocation: 'middle',
-      nameGap: 45,
-      min: 20,
-      max: 100
-    },
-    {
-      gridIndex: 3,
-      name: 'Freq (MHz)',
-      nameLocation: 'middle',
-      nameGap: 45,
-      min: 2000,
-      max: 5600
-    },
-    { gridIndex: 4, name: 'Power (W)', nameLocation: 'middle', nameGap: 45 }
-  ];
+      nameGap: 45
+    });
+  });
+
+  // Helper to get reference lines as ECharts markLine
+  const getMarkLine = (panelNum: number) => {
+    const settings = panelSettingsMap.get(`panel${panelNum}`);
+    if (!settings?.referenceLines || settings.referenceLines.length === 0) {
+      return undefined;
+    }
+    return {
+      silent: true,
+      symbol: 'none',
+      data: settings.referenceLines.map(ref => ({
+        yAxis: ref.value,
+        label: {
+          show: !!ref.label,
+          formatter: ref.label || '',
+          position: 'insideEndTop' as const
+        },
+        lineStyle: {
+          color: ref.color,
+          type: ref.lineStyle === 'solid' ? 'solid' as const : ref.lineStyle === 'dashed' ? 'dashed' as const : 'dotted' as const,
+          width: 1.5
+        }
+      }))
+    };
+  };
+
+  // Get axis index from panelToGridIndex map
+  const getAxisIndex = (panelNum: number) => panelToGridIndex.get(panelNum) ?? (panelNum - 1);
 
   // Panel 1: CPU Residency - always add all series, visibility controlled via dispatchAction
   if (data.cpuResidency.length > 0) {
+    const axisIdx = getAxisIndex(1);
     series.push({
       name: 'CPU Residency',
       type: 'line',
-      xAxisIndex: 0,
-      yAxisIndex: 0,
+      xAxisIndex: axisIdx,
+      yAxisIndex: axisIdx,
       data: data.cpuResidency.map(([x, y]) => [x, y]),
       smooth: smoothingEnabled,
       showSymbol: false,
+      sampling: 'lttb', // Use LTTB sampling for large datasets
+      large: true, // Enable large mode for better performance
+      largeThreshold: 2000,
       lineStyle: { width: 1.5, color: '#5470c6' },
       itemStyle: { color: '#5470c6' },
-      areaStyle: undefined
+      areaStyle: undefined,
+      markLine: getMarkLine(1)
     });
   }
 
   // Panel 2: IA Clip Reason (Scatter)
   if (data.iaClip.length > 0) {
+    const axisIdx = getAxisIndex(2);
     series.push({
       name: 'IA Clip Reason',
       type: 'scatter',
-      xAxisIndex: 1,
-      yAxisIndex: 1,
+      xAxisIndex: axisIdx,
+      yAxisIndex: axisIdx,
       data: data.iaClip.map(([x, y]) => [x, y]),
       symbolSize: 3,
+      large: true,
+      largeThreshold: 2000,
       itemStyle: { color: '#ee6666' }
+      // Note: markLine doesn't make sense for categorical axis
     });
   }
 
   // Panel 3: CPU Temperature (24 lines)
+  const tempAxisIdx = getAxisIndex(3);
+  const tempMarkLine = getMarkLine(3);
   for (let i = 0; i < 24; i++) {
     if (data.temperatures[i] && data.temperatures[i].length > 0) {
       series.push({
         name: `CPU${i} Temp`,
         type: 'line',
-        xAxisIndex: 2,
-        yAxisIndex: 2,
+        xAxisIndex: tempAxisIdx,
+        yAxisIndex: tempAxisIdx,
         data: data.temperatures[i].map(([x, y]) => [x, y]),
         smooth: smoothingEnabled,
         showSymbol: false,
+        sampling: 'lttb',
+        large: true,
+        largeThreshold: 2000,
         lineStyle: { width: 1, color: CPU_COLORS[i] },
         itemStyle: { color: CPU_COLORS[i] },
-        areaStyle: undefined
+        areaStyle: undefined,
+        // Only add markLine to first series to avoid duplicates
+        markLine: i === 0 ? tempMarkLine : undefined
       });
     }
   }
 
   // Panel 4: CPU Frequency (24 lines)
+  const freqAxisIdx = getAxisIndex(4);
+  const freqMarkLine = getMarkLine(4);
   for (let i = 0; i < 24; i++) {
     if (data.frequencies[i] && data.frequencies[i].length > 0) {
       series.push({
         name: `CPU${i} Freq`,
         type: 'line',
-        xAxisIndex: 3,
-        yAxisIndex: 3,
+        xAxisIndex: freqAxisIdx,
+        yAxisIndex: freqAxisIdx,
         data: data.frequencies[i].map(([x, y]) => [x, y]),
         smooth: smoothingEnabled,
         showSymbol: false,
+        sampling: 'lttb',
+        large: true,
+        largeThreshold: 2000,
         lineStyle: { width: 1, color: CPU_COLORS[i] },
         itemStyle: { color: CPU_COLORS[i] },
-        areaStyle: undefined
+        areaStyle: undefined,
+        // Only add markLine to first series to avoid duplicates
+        markLine: i === 0 ? freqMarkLine : undefined
       });
     }
   }
 
   // Panel 5: Power
+  const powerAxisIdx = getAxisIndex(5);
+  const powerMarkLine = getMarkLine(5);
   if (data.powerIA.length > 0) {
     series.push({
       name: 'IA Power',
       type: 'line',
-      xAxisIndex: 4,
-      yAxisIndex: 4,
+      xAxisIndex: powerAxisIdx,
+      yAxisIndex: powerAxisIdx,
       data: data.powerIA.map(([x, y]) => [x, y]),
       smooth: smoothingEnabled,
       showSymbol: false,
+      sampling: 'lttb',
+      large: true,
+      largeThreshold: 2000,
       lineStyle: { width: 1.5, color: POWER_COLORS.ia },
       itemStyle: { color: POWER_COLORS.ia },
-      areaStyle: undefined
+      areaStyle: undefined,
+      markLine: powerMarkLine
     });
   }
   if (data.powerPackage.length > 0) {
     series.push({
       name: 'Package Power',
       type: 'line',
-      xAxisIndex: 4,
-      yAxisIndex: 4,
+      xAxisIndex: powerAxisIdx,
+      yAxisIndex: powerAxisIdx,
       data: data.powerPackage.map(([x, y]) => [x, y]),
       smooth: smoothingEnabled,
       showSymbol: false,
+      sampling: 'lttb',
+      large: true,
+      largeThreshold: 2000,
       lineStyle: { width: 1.5, color: POWER_COLORS.package },
       itemStyle: { color: POWER_COLORS.package },
       areaStyle: undefined
+      // Don't duplicate markLine for Package Power
     });
   }
 
+  // Custom panels (dynamic columns)
+  visibleCustomPanels.forEach((panel, idx) => {
+    const axisIdx = 5 + idx;
+    const colData = data.dynamicColumns[panel.columnName];
+    if (colData && colData.length > 0) {
+      const color = DYNAMIC_PANEL_COLORS[idx % DYNAMIC_PANEL_COLORS.length];
+      series.push({
+        name: panel.title,
+        type: 'line',
+        xAxisIndex: axisIdx,
+        yAxisIndex: axisIdx,
+        data: colData.map(([x, y]) => [x, y]),
+        smooth: smoothingEnabled,
+        showSymbol: false,
+        sampling: 'lttb',
+        large: true,
+        largeThreshold: 2000,
+        lineStyle: { width: 1.5, color },
+        itemStyle: { color },
+        areaStyle: undefined
+      });
+    }
+  });
+
+  // Build xAxisIndex array for dataZoom (includes all panels)
+  const allXAxisIndices = Array.from({ length: totalPanels }, (_, i) => i);
+
   return {
     animation: false, // Disable animation for instant updates
+    progressive: 500, // Progressive rendering for smooth loading
+    progressiveThreshold: 3000, // Enable when more than 3000 points
     legend: {
       show: false, // Hidden legend - visibility controlled via legend.selected
       selected: legendSelected
@@ -371,7 +615,9 @@ function buildChartOption(
         type: 'cross',
         link: [{ xAxisIndex: 'all' }]
       },
-      confine: true
+      confine: true,
+      renderMode: 'html', // HTML tooltip is faster than canvas
+      appendToBody: true // Prevent clipping
     },
     toolbox: {
       right: 10,
@@ -385,13 +631,13 @@ function buildChartOption(
     dataZoom: [
       {
         type: 'inside',
-        xAxisIndex: [0, 1, 2, 3, 4],
+        xAxisIndex: allXAxisIndices,
         start: 0,
         end: 100
       },
       {
         type: 'slider',
-        xAxisIndex: [0, 1, 2, 3, 4],
+        xAxisIndex: allXAxisIndices,
         bottom: 10,
         height: 24,
         start: 0,

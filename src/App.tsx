@@ -16,8 +16,8 @@ import {
   hasData,
   getAllFileNames
 } from './utils/db';
-import type { FilterState, PTATRow, ComparisonState, DataSource, SourceId } from './types/ptat.types';
-import { SOURCE_COLORS } from './types/ptat.types';
+import type { FilterState, PTATRow, ComparisonState, DataSource, SourceId, CustomPanel, AvailableColumn, PanelConfigWithSettings, PanelSettings } from './types/ptat.types';
+import { SOURCE_COLORS, DEFAULT_PANEL_CONFIGS } from './types/ptat.types';
 
 // Default filter state
 const DEFAULT_FILTER_STATE: FilterState = {
@@ -34,8 +34,8 @@ const DEFAULT_COMPARISON_STATE: ComparisonState = {
   unlimitedMode: false
 };
 
-// Downsampling threshold
-const DOWNSAMPLE_THRESHOLD = 2000;
+// Downsampling threshold - balance between detail and performance
+const DOWNSAMPLE_THRESHOLD = 3000;
 
 // All possible source IDs
 const ALL_SOURCE_IDS: SourceId[] = ['A', 'B', 'C', 'D', 'E', 'F'];
@@ -61,6 +61,17 @@ function App() {
   // Parse progress
   const [parseProgress, setParseProgress] = useState<{ fileName: string; percent: number } | null>(null);
   const [activeUploadId, setActiveUploadId] = useState<SourceId | null>(null);
+
+  // Custom panels for dynamic columns
+  const [customPanels, setCustomPanels] = useState<CustomPanel[]>([]);
+
+  // Available columns discovered from CSV (for column picker UI)
+  const [availableColumns, setAvailableColumns] = useState<AvailableColumn[]>([]);
+
+  // Panel configurations (order, settings, reference lines)
+  const [panelConfigs, setPanelConfigs] = useState<PanelConfigWithSettings[]>(() =>
+    DEFAULT_PANEL_CONFIGS.map(config => ({ ...config, settings: { ...config.settings } }))
+  );
 
   // Viewport detection
   const { maxComparisons, isWideScreen } = useViewportComparison(comparison.unlimitedMode);
@@ -133,22 +144,27 @@ function App() {
     setPopoutTooltipDismissed(true);
   }, []);
 
-  // Worker refs - one parser, multiple processors (one per source)
-  const parserWorker = useRef<Worker | null>(null);
+  // Worker refs - pool of parsers for parallel parsing, multiple processors (one per source)
+  const parserWorkerPool = useRef<Worker[]>([]);
   const processorWorkers = useRef<Map<SourceId, Worker>>(new Map());
 
-  // Initialize parser worker
-  useEffect(() => {
-    parserWorker.current = new Worker(
-      new URL('./workers/csv-parser.worker.ts', import.meta.url),
-      { type: 'module' }
-    );
+  // Number of parser workers (use available cores, max 4)
+  const PARSER_POOL_SIZE = Math.min(4, navigator.hardwareConcurrency || 2);
 
-    // Don't auto-load data - user should explicitly load data each session
-    // loadExistingData();
+  // Initialize parser worker pool
+  useEffect(() => {
+    // Create pool of parser workers
+    for (let i = 0; i < PARSER_POOL_SIZE; i++) {
+      const worker = new Worker(
+        new URL('./workers/csv-parser.worker.ts', import.meta.url),
+        { type: 'module' }
+      );
+      parserWorkerPool.current.push(worker);
+    }
 
     return () => {
-      parserWorker.current?.terminate();
+      parserWorkerPool.current.forEach(w => w.terminate());
+      parserWorkerPool.current = [];
       processorWorkers.current.forEach(worker => worker.terminate());
     };
   }, []);
@@ -180,6 +196,9 @@ function App() {
     return worker;
   }, []);
 
+  // Get custom column names from custom panels
+  const customColumnNames = customPanels.filter(p => p.visible).map(p => p.columnName);
+
   // Process data for a specific source when its data or selected file changes
   useEffect(() => {
     sources.forEach(source => {
@@ -204,14 +223,15 @@ function App() {
           rows: source.allRows,
           selectedFiles: [source.filterState.selectedFile],
           visibleColumns: null,
-          downsampleThreshold: DOWNSAMPLE_THRESHOLD
+          downsampleThreshold: DOWNSAMPLE_THRESHOLD,
+          customColumns: customColumnNames  // Pass custom column names for dynamic panels
         });
       }
     });
-  }, [sources.map(s => `${s.id}-${s.allRows.length}-${s.filterState.selectedFile}`).join(','), getProcessorWorker]);
+  }, [sources.map(s => `${s.id}-${s.allRows.length}-${s.filterState.selectedFile}`).join(','), getProcessorWorker, customColumnNames.join(',')]);
 
-  // Load existing data from IndexedDB (into source A)
-  const loadExistingData = async () => {
+  // Load existing data from IndexedDB (into source A) - disabled to not auto-load on refresh
+  const _loadExistingData = async () => {
     try {
       if (await hasData()) {
         const names = await getAllFileNames();
@@ -234,8 +254,9 @@ function App() {
       console.error('Error loading existing data:', error);
     }
   };
+  void _loadExistingData; // Kept for potential future use
 
-  // Handle file selection for a specific source
+  // Handle file selection for a specific source - with parallel parsing
   const handleFilesSelected = useCallback(async (files: File[], sourceId: SourceId) => {
     if (files.length === 0) return;
 
@@ -244,43 +265,74 @@ function App() {
       s.id === sourceId ? { ...s, isLoading: true } : s
     ));
     setActiveUploadId(sourceId);
-    setParseProgress(null);
+    setParseProgress({ fileName: `Parsing ${files.length} files...`, percent: 0 });
 
     // Clear IndexedDB only for source A
     if (sourceId === 'A') {
       await clearAllData();
     }
 
+    // Parse files in parallel using worker pool
+    const parsePromises: Promise<{ rows: PTATRow[]; fileName: string; availableColumns?: unknown[] } | null>[] = [];
+    const completedCount = { value: 0 };
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const workerIdx = i % parserWorkerPool.current.length;
+      const worker = parserWorkerPool.current[workerIdx];
+
+      parsePromises.push(
+        parseFileWithWorker(file, worker, () => {
+          completedCount.value++;
+          setParseProgress({
+            fileName: `Parsed ${completedCount.value}/${files.length} files`,
+            percent: Math.round((completedCount.value / files.length) * 100)
+          });
+        })
+      );
+    }
+
+    // Wait for all files to be parsed
+    const results = await Promise.all(parsePromises);
+
+    // Collect results
     const newRows: PTATRow[] = [];
     const newFileNames: string[] = [];
-    let filesProcessed = 0;
+    let availableColumnsSet = false;
 
-    for (const file of files) {
-      setParseProgress({ fileName: file.name, percent: 0 });
-
-      const result = await parseFileWithWorker(file);
-
+    for (const result of results) {
       if (result) {
         newRows.push(...result.rows);
         newFileNames.push(result.fileName);
 
-        // Only save to IndexedDB for source A
-        if (sourceId === 'A') {
+        // Store available columns from first file
+        if (!availableColumnsSet && result.availableColumns && result.availableColumns.length > 0) {
+          setAvailableColumns(result.availableColumns as AvailableColumn[]);
+          availableColumnsSet = true;
+        }
+      }
+    }
+
+    // Sort rows by time to ensure proper ordering after parallel parse
+    newRows.sort((a, b) => a.time - b.time);
+
+    // Save to IndexedDB for source A (batch insert for speed)
+    if (sourceId === 'A' && newRows.length > 0) {
+      // Save file metadata
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const result = results[i];
+        if (result) {
           await saveFileMetadata({
             name: result.fileName,
             size: file.size,
             rowCount: result.rows.length,
             uploadedAt: new Date()
           });
-          await saveRows(result.rows);
         }
       }
-
-      filesProcessed++;
-      setParseProgress({
-        fileName: file.name,
-        percent: Math.round((filesProcessed / files.length) * 100)
-      });
+      // Batch save rows
+      await saveRows(newRows);
     }
 
     // Update source with new data
@@ -304,35 +356,35 @@ function App() {
     setActiveUploadId(null);
   }, []);
 
-  // Parse a single file using the worker
-  const parseFileWithWorker = (file: File): Promise<{ rows: PTATRow[]; fileName: string } | null> => {
+  // Parse a single file using a specific worker from the pool
+  const parseFileWithWorker = (
+    file: File,
+    worker: Worker,
+    onComplete?: () => void
+  ): Promise<{ rows: PTATRow[]; fileName: string; availableColumns?: unknown[] } | null> => {
     return new Promise((resolve) => {
-      if (!parserWorker.current) {
-        resolve(null);
-        return;
-      }
-
       const handleMessage = (event: MessageEvent) => {
+        if (event.data.fileName !== file.name) return; // Ignore messages for other files
+
         if (event.data.type === 'result') {
-          parserWorker.current?.removeEventListener('message', handleMessage);
+          worker.removeEventListener('message', handleMessage);
+          onComplete?.();
           resolve({
             rows: event.data.rows,
-            fileName: event.data.fileName
-          });
-        } else if (event.data.type === 'progress') {
-          setParseProgress({
             fileName: event.data.fileName,
-            percent: event.data.percent
+            availableColumns: event.data.availableColumns
           });
         } else if (event.data.type === 'error') {
           console.error('Parse error:', event.data.error);
-          parserWorker.current?.removeEventListener('message', handleMessage);
+          worker.removeEventListener('message', handleMessage);
+          onComplete?.();
           resolve(null);
         }
+        // Ignore progress messages for now (handled at batch level)
       };
 
-      parserWorker.current.addEventListener('message', handleMessage);
-      parserWorker.current.postMessage({ type: 'parse', file });
+      worker.addEventListener('message', handleMessage);
+      worker.postMessage({ type: 'parse', file });
     });
   };
 
@@ -392,6 +444,56 @@ function App() {
       s.id === sourceId
         ? { ...s, filterState: { ...s.filterState, selectedFile } }
         : s
+    ));
+  }, []);
+
+  // Add a custom panel for a column
+  const handleAddCustomPanel = useCallback((column: AvailableColumn) => {
+    // Check if already added
+    if (customPanels.some(p => p.columnName === column.name)) return;
+
+    const newPanel: CustomPanel = {
+      id: column.id,
+      columnName: column.name,
+      title: column.name.split('-').pop() || column.name,  // Use last part as title
+      type: column.type === 'categorical' ? 'categorical' : 'numeric',
+      visible: true
+    };
+
+    setCustomPanels(prev => [...prev, newPanel]);
+  }, [customPanels]);
+
+  // Remove a custom panel
+  const handleRemoveCustomPanel = useCallback((panelId: string) => {
+    setCustomPanels(prev => prev.filter(p => p.id !== panelId));
+  }, []);
+
+  // Handle panel reordering (from drag-and-drop)
+  const handlePanelReorder = useCallback((reorderedPanelIds: string[]) => {
+    setPanelConfigs(prev => {
+      // Create a map for quick lookup
+      const configMap = new Map(prev.map(c => [c.id, c]));
+
+      // Build new array in the specified order with updated order values
+      return reorderedPanelIds.map((id, index) => {
+        const config = configMap.get(id);
+        if (config) {
+          return {
+            ...config,
+            settings: { ...config.settings, order: index }
+          };
+        }
+        return null;
+      }).filter((c): c is PanelConfigWithSettings => c !== null);
+    });
+  }, []);
+
+  // Handle panel settings change
+  const handlePanelSettingsChange = useCallback((panelId: string, newSettings: Partial<PanelSettings>) => {
+    setPanelConfigs(prev => prev.map(config =>
+      config.id === panelId
+        ? { ...config, settings: { ...config.settings, ...newSettings } }
+        : config
     ));
   }, []);
 
@@ -521,6 +623,13 @@ function App() {
                             onFilterChange={(state) => handleFilterChange(state, source.id)}
                             onClearData={() => handleClearData(source.id)}
                             rowCount={source.allRows.length}
+                            availableColumns={availableColumns}
+                            customPanels={customPanels}
+                            onAddCustomPanel={handleAddCustomPanel}
+                            onRemoveCustomPanel={handleRemoveCustomPanel}
+                            panelConfigs={panelConfigs}
+                            onPanelReorder={handlePanelReorder}
+                            onPanelSettingsChange={handlePanelSettingsChange}
                           />
                         </div>
                       )}
@@ -582,6 +691,13 @@ function App() {
                     isPoppedOut={isPoppedOut}
                     showPopoutTooltip={showPopoutTooltip}
                     onDismissPopoutTooltip={handleDismissPopoutTooltip}
+                    availableColumns={availableColumns}
+                    customPanels={customPanels}
+                    onAddCustomPanel={handleAddCustomPanel}
+                    onRemoveCustomPanel={handleRemoveCustomPanel}
+                    panelConfigs={panelConfigs}
+                    onPanelReorder={handlePanelReorder}
+                    onPanelSettingsChange={handlePanelSettingsChange}
                   />
                 </div>
               </div>
@@ -597,6 +713,13 @@ function App() {
                 isPoppedOut={isPoppedOut}
                 showPopoutTooltip={showPopoutTooltip}
                 onDismissPopoutTooltip={handleDismissPopoutTooltip}
+                availableColumns={availableColumns}
+                customPanels={customPanels}
+                onAddCustomPanel={handleAddCustomPanel}
+                onRemoveCustomPanel={handleRemoveCustomPanel}
+                panelConfigs={panelConfigs}
+                onPanelReorder={handlePanelReorder}
+                onPanelSettingsChange={handlePanelSettingsChange}
               />
             )}
           </div>
@@ -647,6 +770,8 @@ function App() {
               syncZoom={comparison.syncZoom}
               visibleColumns={sourceA.filterState.visibleColumns}
               independentControls={comparison.independentControls}
+              customPanels={customPanels}
+              panelConfigs={panelConfigs}
             />
           ) : (
             <GraphBuilder
@@ -654,6 +779,8 @@ function App() {
               visibleColumns={sourceA.filterState.visibleColumns}
               smoothingEnabled={true}
               isLoading={sourceA.isProcessing}
+              customPanels={customPanels}
+              panelConfigs={panelConfigs}
             />
           )}
         </div>

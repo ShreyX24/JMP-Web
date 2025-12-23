@@ -1,5 +1,5 @@
 import { FileNameSelector, ColumnSelector } from './LocalDataFilter';
-import type { Column, FilterState } from '../types/ptat.types';
+import type { Column, FilterState, AvailableColumn, CustomPanel, PanelConfigWithSettings, PanelSettings } from '../types/ptat.types';
 
 interface ControlPanelProps {
   fileNames: string[];
@@ -14,6 +14,15 @@ interface ControlPanelProps {
   showPopoutButton?: boolean;
   showPopoutTooltip?: boolean;
   onDismissPopoutTooltip?: () => void;
+  // Custom panels props
+  availableColumns?: AvailableColumn[];
+  customPanels?: CustomPanel[];
+  onAddCustomPanel?: (column: AvailableColumn) => void;
+  onRemoveCustomPanel?: (panelId: string) => void;
+  // Panel configuration props (for drag-drop and settings)
+  panelConfigs?: PanelConfigWithSettings[];
+  onPanelReorder?: (reorderedIds: string[]) => void;
+  onPanelSettingsChange?: (panelId: string, settings: Partial<PanelSettings>) => void;
 }
 
 export default function ControlPanel({
@@ -27,7 +36,14 @@ export default function ControlPanel({
   isPoppedOut = false,
   showPopoutButton = true,
   showPopoutTooltip = false,
-  onDismissPopoutTooltip
+  onDismissPopoutTooltip,
+  availableColumns = [],
+  customPanels = [],
+  onAddCustomPanel,
+  onRemoveCustomPanel,
+  panelConfigs = [],
+  onPanelReorder,
+  onPanelSettingsChange
 }: ControlPanelProps) {
   const handleFileSelectionChange = (selected: string | null) => {
     onFilterChange({
@@ -112,6 +128,13 @@ export default function ControlPanel({
           <ColumnSelector
             columns={filterState.visibleColumns}
             onChange={handleColumnsChange}
+            availableColumns={availableColumns}
+            customPanels={customPanels}
+            onAddCustomPanel={onAddCustomPanel}
+            onRemoveCustomPanel={onRemoveCustomPanel}
+            panelConfigs={panelConfigs}
+            onPanelReorder={onPanelReorder}
+            onPanelSettingsChange={onPanelSettingsChange}
           />
         </div>
       </div>

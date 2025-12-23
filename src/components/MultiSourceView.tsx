@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react';
 import GraphBuilder from './GraphBuilder';
-import type { DataSource, Column, ZoomState } from '../types/ptat.types';
+import type { DataSource, Column, ZoomState, CustomPanel, PanelConfigWithSettings } from '../types/ptat.types';
 import { SOURCE_COLORS } from '../types/ptat.types';
 
 interface MultiSourceViewProps {
@@ -9,6 +9,8 @@ interface MultiSourceViewProps {
   syncZoom: boolean;
   visibleColumns: Column[];  // Shared columns (when not independent)
   independentControls: boolean;
+  customPanels?: CustomPanel[];  // Dynamic panels for additional columns
+  panelConfigs?: PanelConfigWithSettings[];  // Panel configuration with order and settings
 }
 
 export default function MultiSourceView({
@@ -16,7 +18,9 @@ export default function MultiSourceView({
   layout,
   syncZoom,
   visibleColumns,
-  independentControls
+  independentControls,
+  customPanels = [],
+  panelConfigs = []
 }: MultiSourceViewProps) {
   const [zoomState, setZoomState] = useState<ZoomState>({ start: 0, end: 100 });
 
@@ -111,6 +115,8 @@ export default function MultiSourceView({
               externalZoom={syncZoom ? zoomState : undefined}
               chartId={`chart${source.id}`}
               compact={layout === 'vertical' || activeSources.length > 2}
+              customPanels={customPanels}
+              panelConfigs={panelConfigs}
             />
           </div>
         );
